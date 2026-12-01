@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Henshin Box</title>
+<style>
+  :root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+  html{scroll-padding-top:env(safe-area-inset-top,0px);background:#111;color-scheme:dark}
+  body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:480px;margin:0 auto;padding:16px}
+  input,select,button{font:inherit;box-sizing:border-box;border-radius:8px;padding:10px;border:1px solid #444}
+  input,select{width:100%;margin:4px 0;background:#222;color:#eee}
+  button{background:#c62828;color:#fff;cursor:pointer}
+  .row{display:flex;gap:8px;margin:6px 0}
+  .row .play{flex:1;text-align:left;background:#262626}
+  #status{padding:10px;background:#1d2b1d;border-radius:8px;white-space:pre-line}
+  #mic{width:100%;padding:18px;font-size:1.2rem}
+  #mic.on{background:#2e7d32}
+  pre{background:#222;padding:10px;border-radius:8px;overflow-x:auto}
+  label{display:block;margin:8px 0}
+</style>
+</head>
+<body>
+<h1>Henshin Box</h1>
+<p>Active Rider: <b id="active">none</b></p>
+<p id="status">Add a sound to start.</p>
+
+<button id="mic">Turn voice on</button>
+<p>Heard: <b id="heard">nothing yet</b></p>
+<input id="typed" placeholder="Or type a command, then press Enter">
+
+<h2>Import Pack</h2>
+<label>Choose the pack folder (the one with <b>pack.json</b>)
+  <input id="folder" type="file" webkitdirectory multiple>
+</label>
+<label>No folder option on your phone? Choose the pack as a ZIP file
+  <input id="zip" type="file" accept=".zip,application/zip">
+</label>
+<details>
+  <summary>How to arrange a pack</summary>
+<pre>My Pack/
+  pack.json
+  Ooo/
+    Tatoba/
+      transformation.mp3
+      final-attack.mp3   (optional move)</pre>
+  <p>Say the form's name to transform. Extra voice commands can be added to a Rider in pack.json:</p>
+<pre>"commands": { "Tatoba": ["ta to ba"] }</pre>
+</details>
+
+<h2>Add Sound</h2>
+<form id="form">
+  <input id="rider" placeholder="Rider name (example: OOO)" required>
+  <select id="type">
+    <option value="henshin">Transformation (selects this Rider)</option>
+    <option value="move">Move, such as final attack (only after transforming)</option>
+  </select>
+  <input id="commands" placeholder="Commands, comma separated (example: o's, ohs)" required>
+  <input id="file" type="file" accept="audio/*" required>
+  <button>Save</button>
+</form>
+
+<h2>Edit Form</h2>
+<form id="editor">
+  <label>Select form <select id="pick"></select></label>
+  <label>Label <input id="editLabel" required></label>
+  <label>Voice commands, comma separated <input id="editCommands"></label>
+  <button>Save changes</button>
+</form>
+
+<h2>My Sounds</h2>
+<div id="list"></div>
+
+<script>
+// Android app only: maps the page's SpeechRecognition to the phone's own recognizer
+(function () {
+  if (!window.AndroidSpeech) return;
+  let cur = null;
+  class AndroidSR {
+    constructor() { this.lang = "en-US"; this.continuous = false; this.maxAlternatives = 1; }
+    start() { cur = this; AndroidSpeech.start(this.lang, this.maxAlternatives); }
+    abort() { if (cur !== this) return; cur = null; AndroidSpeech.abort(); setTimeout(() => this.onend && this.onend(), 0); }
+    stop() { this.abort(); }
+  }
+  window.SpeechRecognition = AndroidSR;
+  window.__sr = {
+    started() { cur && cur.onstart && cur.onstart(); },
+    result(list) {
+      const r = cur; if (!r || !r.onresult) return;
+      const alts = list.map(t => ({ transcript: t, confidence: 1 })); alts.isFinal = true;
+      r.onresult({ resultIndex: 0, results: [alts] });
+    },
+    error(code) { cur && cur.onerror && cur.onerror({ error: code }); },
+    end() { const r = cur; cur = null; r && r.onend && r.onend(); }
+  };
+})();
+</script>
+<script>
+const $ = id => document.getElementById(id);
+let sounds = [], active = "", activeForm = "", db = null, player = null, listening = false, rec = null;
+const audio = new Audio();           // one player, so a single tap unlocks it
+
+const clean = t => t.toLowerCase().replace(/['’`]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const say = t => $("status").textContent = t;
+
+// Transformations work anytime. Moves work only for the active Rider.
+const isHenshin = s => s.type ? s.type === "henshin" : !s.commands.includes("final attack");
+const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+function findSound(text, list, current, form) {
+  const heard = " " + clean(text) + " ";
+  let best = null, bestScore = 0;
+  for (const s of list) {
+    const mine = same(s.rider, current);
+    if (!mine && !isHenshin(s)) continue;
+    for (const c of s.commands) {
+      if (!c || !heard.includes(" " + c + " ")) continue;
+      const score = (mine ? 1000 : 0) + c.length + (form && s.form === form ? 0.5 : 0);
+      if (score > bestScore) { best = s; bestScore = score; }
+    }
+  }
+  return best;
+}
+
+// Close matches for names the browser mishears, such as "ta toba" for "tatoba"
+function distance(a, b) {
+  let row = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++)
+      next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] !== b[j - 1]));
+    row = next;
+  }
+  return row[b.length];
+}
+
+function findClose(text, list, current, form) {
+  const words = clean(text).split(" ");
+  let best = [], bestScore = Infinity;
+  for (const s of list) {
+    const mine = same(s.rider, current);
+    if (!mine && !isHenshin(s)) continue;
+    for (const c of s.commands) {
+      const want = c.replace(/ /g, ""), size = c.split(" ").length;
+      if (want.length < 5) continue;                      // short words must be exact
+      for (let n = Math.max(1, size - 1); n <= size + 2; n++) {
+        for (let i = 0; i + n <= words.length; i++) {
+          const miss = distance(words.slice(i, i + n).join(""), want) / want.length;
+          if (miss > 0.25) continue;
+          const score = miss - (mine ? 0.001 : 0) - (form && s.form === form ? 0.0001 : 0) - want.length / 1e6;
+          if (score < bestScore) { best = [s]; bestScore = score; }
+          else if (score === bestScore && !best.includes(s)) best.push(s);
+        }
+      }
+    }
+  }
+  return best.length === 1 ? best[0] : null;              // do not guess between two sounds
+}
+
+function play(s) {
+  stopSound();
+  if (isHenshin(s)) { active = s.rider; activeForm = s.form || ""; $("active").textContent = active; }
+  const url = URL.createObjectURL(s.blob);
+  player = url;
+  if (rec) rec.abort();              // do not listen to our own sound
+  const done = () => { if (player !== url) return; stopSound(); startRec(); };
+  audio.onended = done;
+  audio.onerror = () => { say("That file could not be played."); done(); };
+  audio.src = url;
+  audio.play().then(() => say("Playing: " + s.rider + " / " + (s.label || s.commands[0])))
+    .catch(e => {
+      if (player !== url) return;
+      say(e.name === "NotAllowedError" ? "Tap anywhere once to allow sound, then say it again."
+        : "That file could not be played.");
+      done();
+    });
+}
+
+function stopSound() {
+  if (!player) return;
+  audio.pause();
+  URL.revokeObjectURL(player);
+  player = null;
+}
+
+// Takes one phrase, or several guesses of what was said (best guess first)
+function run(heard) {
+  const guesses = [].concat(heard);
+  $("heard").textContent = guesses[0];
+  let s = null;
+  for (const find of [findSound, findClose])
+    for (const g of guesses) s = s || find(g, sounds, active, activeForm);
+  if (s) play(s); else say('No sound for "' + guesses[0] + '" (active Rider: ' + (active || "none") + ")");
+}
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function startRec() {
+  if (!listening || player || rec || document.hidden) return;
+  const r = rec = new SR();
+  let wait = 100;
+  r.lang = "en-US";
+  r.continuous = true;
+  r.maxAlternatives = 5;
+  r.onstart = () => { if (!player) $("mic").textContent = "Listening... (tap to turn off)"; };
+  r.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (player || !e.results[i].isFinal) continue;
+      run([...e.results[i]].map(a => a.transcript.trim()));
+    }
+  };
+  r.onerror = e => {
+    if (["not-allowed", "service-not-allowed", "audio-capture", "language-not-supported"].includes(e.error)) {
+      setVoice(false);
+      say("Voice not available (" + e.error + "). Allow the microphone, then turn voice on. You can still tap or type.");
+    } else if (e.error === "network") {
+      wait = 3000;
+      say("Voice needs its offline language pack (or internet). Trying again...");
+    }
+  };
+  r.onend = () => { rec = null; setTimeout(startRec, wait); };
+  try { r.start(); } catch { rec = null; setTimeout(startRec, 1000); }
+}
+
+function setVoice(on) {
+  listening = on;
+  $("mic").classList.toggle("on", on);
+  $("mic").textContent = on ? "Voice on (tap to turn off)" : "Turn voice on";
+  if (on) startRec(); else if (rec) rec.abort();
+}
+
+$("mic").onclick = () => {
+  if (!SR) return say("This browser has no voice recognition. Try Chrome.");
+  setVoice(!listening);
+  try { localStorage.setItem("henshin-voice", listening ? "on" : "off"); } catch {}
+  say(listening ? "Say a form name." : "Voice off.");
+};
+
+// Browsers only allow sound after a tap: use the first one to unlock the player
+const silence = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==";
+addEventListener("pointerdown", () => {
+  if (player) return;
+  audio.onended = audio.onerror = null;
+  audio.src = silence;
+  audio.play().catch(() => {});
+}, { once: true, capture: true });
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden) startRec(); });
+
+$("typed").onkeydown = e => { if (e.key === "Enter") run(e.target.value); };
+
+function soundRow(s) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const p = document.createElement("button");
+  p.className = "play";
+  p.textContent = (isHenshin(s) ? "Transformation: " : "Move: ")
+    + (s.label ? s.label + " (say: " + s.commands.join(", ") + ")" : s.commands.join(", "));
+  p.onclick = () => play(s);
+  const d = document.createElement("button");
+  d.textContent = "Delete";
+  d.onclick = () => {
+    sounds = sounds.filter(x => x.id !== s.id);
+    if (db) db.transaction("sounds", "readwrite").objectStore("sounds").delete(s.id);
+    render();
+  };
+  const edit = document.createElement("button");
+  edit.textContent = "Edit";
+  edit.onclick = () => {
+    $("pick").value = s.id;
+    showForm();
+    $("editor").scrollIntoView({ behavior: "smooth" });
+    $("editLabel").focus({ preventScroll: true });
+  };
+  row.append(p, edit, d);
+  return row;
+}
+
+const nameOf = s => s.label || s.commands[0];
+const picked = () => sounds.find(s => String(s.id) === $("pick").value);
+
+// Fill the edit boxes with the selected form
+function showForm() {
+  const s = picked();
+  $("editLabel").value = s ? nameOf(s) : "";
+  $("editCommands").value = s ? s.commands.join(", ") : "";
+}
+
+function fillPicker() {
+  const before = $("pick").value;
+  const sorted = [...sounds].sort((a, b) => a.rider.localeCompare(b.rider) || nameOf(a).localeCompare(nameOf(b)));
+  $("pick").replaceChildren(new Option(sounds.length ? "Choose a form..." : "No forms yet", ""),
+    ...sorted.map(s => new Option(s.rider + ": " + nameOf(s) + (isHenshin(s) ? "" : " (move)"), s.id)));
+  $("pick").value = sounds.some(s => String(s.id) === before) ? before : "";
+  if ($("pick").value !== before) showForm();
+}
+
+$("pick").onchange = showForm;
+
+$("editor").onsubmit = async e => {
+  e.preventDefault();
+  const s = picked();
+  if (!s) return say("Select a form first.");
+  const label = $("editLabel").value.trim();
+  const typed = $("editCommands").value.split(",").map(clean).filter(Boolean);
+  if (!label) return say("Enter a label.");
+  // a new label can also be spoken
+  if (label !== nameOf(s) && isHenshin(s)) typed.push(...formCommands(label, s.rider));
+  const commands = [...new Set(typed)];
+  if (!commands.length) return say("Enter at least one voice command.");
+  Object.assign(s, { label, commands, edited: true });
+  const saved = store(s);
+  render();
+  showForm();
+  say(await saved ? "Saved: " + label : "Changed for now, but it could not be saved for next time.");
+};
+
+// One section per Rider, transformations first
+function render() {
+  fillPicker();
+  const groups = new Map();
+  for (const s of sounds) {
+    const key = s.rider.trim().toLowerCase();
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  $("list").replaceChildren(...[...groups.keys()].sort().map(key => {
+    const items = groups.get(key).sort((a, b) => isHenshin(b) - isHenshin(a));
+    const box = document.createElement("section");
+    const title = document.createElement("h3");
+    title.textContent = items[0].rider;
+    box.append(title, ...items.map(soundRow));
+    return box;
+  }));
+}
+
+// Add or replace a sound, and save it for next time
+let lastId = 0;
+function addSound(data) {
+  lastId = Math.max(Date.now(), lastId + 1);
+  const s = { id: lastId, ...data };
+  // pack sounds are matched by their file path, typed-in sounds by Rider, type and commands
+  const old = sounds.find(x => s.key || x.key ? x.key === s.key
+    : same(x.rider, s.rider) && isHenshin(x) === isHenshin(s) && x.commands.join() === s.commands.join());
+  // importing a pack again keeps the label and commands you edited
+  if (old?.edited && s.key) Object.assign(s, { label: old.label, commands: old.commands, edited: true });
+  if (old) { s.id = old.id; sounds[sounds.indexOf(old)] = s; }
+  else sounds.push(s);
+  return { replaced: !!old, saved: store(s) };
+}
+
+// Resolves to true once the sound is really stored
+function store(s) {
+  return new Promise(resolve => {
+    if (!db) return resolve(false);
+    try {
+      const tx = db.transaction("sounds", "readwrite");
+      tx.objectStore("sounds").put(s);
+      tx.oncomplete = () => resolve(true);
+      tx.onabort = () => resolve(false);
+    } catch { resolve(false); }
+  });
+}
+
+// Pack layout: pack.json, then RiderFolder/FormFolder/sound.mp3
+const pathOf = f => (f.path || f.file.webkitRelativePath || f.file.name).normalize();
+const spaced = t => t.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").replace(/[-_]+/g, " ");
+const lookup = (obj, key) => Object.entries(obj || {}).find(([k]) => same(k, key))?.[1];
+
+// Voice commands for a form: its label, the label without the Rider name, and any extras
+function formCommands(label, rider, extra) {
+  const full = clean(label), prefix = clean(rider) + " ";
+  const list = [full];
+  if (full.startsWith(prefix)) list.push(full.slice(prefix.length));
+  for (const c of [].concat(extra || [])) list.push(clean(String(c)));
+  return [...new Set(list.filter(Boolean))];
+}
+
+// entries: [{ file, path }]  (path is only set for files taken from a ZIP)
+async function importPack(entries) {
+  const packs = entries.filter(f => /(^|\/)pack\.json$/i.test(pathOf(f)) && !pathOf(f).startsWith("__MACOSX/"));
+  if (!packs.length) return say("No pack.json found. Choose the pack's main folder.");
+  let added = 0, replaced = 0, unsaved = 0;
+  const problems = [];
+  for (const p of packs) {
+    let pack;
+    try { pack = JSON.parse((await p.file.text()).replace(/^﻿/, "")); }
+    catch { problems.push(pathOf(p) + ": not valid JSON."); continue; }
+    const root = pathOf(p).slice(0, -"pack.json".length);
+    const audio = entries.filter(f => pathOf(f).startsWith(root) && /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(pathOf(f)))
+      .sort((a, b) => pathOf(a).localeCompare(pathOf(b)));
+    if (!audio.length) problems.push(pathOf(p) + ": no sound files next to it.");
+    for (const f of audio) {
+      const rel = pathOf(f).slice(root.length);
+      const parts = rel.split("/");
+      if (parts.length !== 3) { problems.push(rel + ": skipped, expected Rider/Form/file."); continue; }
+      const [riderDir, formDir, fileName] = parts;
+      const info = lookup(pack?.riders, riderDir);
+      const rider = String(info?.name || spaced(riderDir)).trim();
+      const label = String(lookup(info?.labels, formDir) || spaced(formDir));
+      const names = formCommands(label, rider, lookup(info?.commands, formDir));
+      const base = fileName.replace(/\.[^.]+$/, "");
+      const isTransform = /^(transformation|henshin)$/i.test(base);
+      const move = clean(spaced(base));
+      if (!isTransform && !move) { problems.push(rel + ": skipped, file name has no words."); continue; }
+      const result = addSound({
+        key: [pack?.name || "", rel].join("/").toLowerCase(),
+        rider, label, form: riderDir + "/" + formDir,
+        type: isTransform ? "henshin" : "move",
+        commands: isTransform ? names : [move, ...names.map(n => n + " " + move)],
+        blob: f.file
+      });
+      if (result.replaced) replaced++; else added++;
+      say("Saving " + rel + "...\nKeep this page open.");
+      if (!await result.saved) unsaved++;
+    }
+  }
+  render();
+  say(["Imported: " + added + " added, " + replaced + " replaced, " + problems.length + " problem(s)."
+    + (unsaved ? " " + unsaved + " could not be saved for next time." : ""), ...problems].join("\n"));
+}
+
+// Minimal ZIP reader (stored and deflated files, no ZIP64 or passwords)
+async function unzip(zip) {
+  const view = async (from, to) => new DataView(await zip.slice(from, to).arrayBuffer());
+  const tailStart = Math.max(0, zip.size - 65557);
+  const tail = await view(tailStart, zip.size);
+  let end = tail.byteLength - 22;
+  while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error("not a ZIP file");
+  const count = tail.getUint16(end + 10, true);
+  const size = tail.getUint32(end + 12, true), offset = tail.getUint32(end + 16, true);
+  const dir = await view(offset, offset + size);
+  const out = [];
+  for (let i = 0, at = 0; i < count; i++) {
+    const flags = dir.getUint16(at + 8, true), method = dir.getUint16(at + 10, true);
+    const packed = dir.getUint32(at + 20, true), nameLen = dir.getUint16(at + 28, true);
+    const skip = dir.getUint16(at + 30, true) + dir.getUint16(at + 32, true);
+    const local = dir.getUint32(at + 42, true);
+    const path = new TextDecoder().decode(new Uint8Array(dir.buffer, at + 46, nameLen)).replace(/\\/g, "/");
+    at += 46 + nameLen + skip;
+    if (!/(pack\.json|\.(mp3|m4a|wav|ogg|aac|flac))$/i.test(path) || path.startsWith("__MACOSX/")) continue;
+    if (flags & 1 || (method !== 0 && method !== 8)) throw new Error("unsupported ZIP (password or compression type)");
+    const head = await view(local, local + 30);
+    const start = local + 30 + head.getUint16(26, true) + head.getUint16(28, true);
+    let data = zip.slice(start, start + packed);
+    if (method === 8) data = await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+    const ext = path.split(".").pop().toLowerCase();
+    const mime = { mp3: "audio/mpeg", m4a: "audio/mp4", json: "application/json" }[ext] || "audio/" + ext;
+    out.push({ path, file: new Blob([data], { type: mime }) });
+  }
+  return out;
+}
+
+$("folder").onchange = async e => {
+  say("Importing...");
+  await importPack([...e.target.files].map(file => ({ file })));
+  e.target.value = "";             // allow picking the same folder again
+};
+$("zip").onchange = async e => {
+  const zip = e.target.files[0];
+  if (!zip) return;
+  say("Importing...");
+  try { await importPack(await unzip(zip)); }
+  catch (err) { say("Could not open the ZIP: " + err.message); }
+  e.target.value = "";
+};
+
+$("form").onsubmit = e => {
+  e.preventDefault();
+  const s = {
+    rider: $("rider").value.trim(),
+    type: $("type").value,
+    commands: $("commands").value.split(",").map(clean).filter(Boolean),
+    blob: $("file").files[0]
+  };
+  if (!s.rider || !s.commands.length) return say("Enter a Rider name and a command.");
+  const { replaced, saved } = addSound(s);
+  saved.then(ok => { if (!ok && db) say("Added, but it could not be saved for next time."); });
+  e.target.reset();
+  render();
+  say(!db ? "Added for now. This browser is not saving sounds." : replaced ? "Replaced." : "Added.");
+};
+
+function autoVoice() {
+  let saved = null;
+  try { saved = localStorage.getItem("henshin-voice"); } catch {}
+  if (!SR) return say("This browser has no voice recognition. Try Chrome. You can still tap or type.");
+  if (saved === "off") return;
+  setVoice(true);
+  say("Voice starts by itself. Allow the microphone and tap anywhere once for sound.");
+}
+render();
+autoVoice();
+
+try {
+  const open = indexedDB.open("henshin-box", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("sounds", { keyPath: "id" });
+  open.onsuccess = () => {
+    db = open.result;
+    const get = db.transaction("sounds").objectStore("sounds").getAll();
+    get.onsuccess = () => { sounds = get.result; render(); };
+  };
+} catch {}
+</script>
+</body>
+</html>
